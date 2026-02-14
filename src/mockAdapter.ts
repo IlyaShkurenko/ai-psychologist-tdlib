@@ -28,8 +28,22 @@ export class MockTelegramAdapter implements TelegramAdapter {
         createdAt: now,
       },
       chats: [
-        { id: 1, title: "Alex", unreadCount: 1, lastMessageSnippet: "Can we talk later?" },
-        { id: 2, title: "Team Chat", unreadCount: 0, lastMessageSnippet: "Release moved to Friday" },
+        {
+          id: 1,
+          title: "Alex",
+          unreadCount: 1,
+          lastMessageSnippet: "Can we talk later?",
+          lastMessageTs: now - 1000 * 60 * 70,
+          isPrivate: true,
+        },
+        {
+          id: 2,
+          title: "Team Chat",
+          unreadCount: 0,
+          lastMessageSnippet: "Release moved to Friday",
+          lastMessageTs: now - 1000 * 60 * 60 * 8,
+          isPrivate: false,
+        },
       ],
       messagesByChatId: new Map([
         [
@@ -116,7 +130,7 @@ export class MockTelegramAdapter implements TelegramAdapter {
       stillExists.info.authState = "ready";
       stillExists.info.qrLink = undefined;
       this.emit(sessionId, "auth_state", { authState: "ready" });
-      this.emit(sessionId, "chats_updated", { chats: stillExists.chats });
+      this.emit(sessionId, "chats_updated", { chats: this.visibleChats(stillExists) });
     }, 2500).unref();
   }
 
@@ -144,7 +158,7 @@ export class MockTelegramAdapter implements TelegramAdapter {
     session.info.authState = "ready";
     session.info.qrLink = undefined;
     this.emit(sessionId, "auth_state", { authState: "ready" });
-    this.emit(sessionId, "chats_updated", { chats: session.chats });
+    this.emit(sessionId, "chats_updated", { chats: this.visibleChats(session) });
   }
 
   async submitPassword(sessionId: string, password: string): Promise<void> {
@@ -155,12 +169,15 @@ export class MockTelegramAdapter implements TelegramAdapter {
     session.info.authState = "ready";
     session.info.qrLink = undefined;
     this.emit(sessionId, "auth_state", { authState: "ready" });
-    this.emit(sessionId, "chats_updated", { chats: session.chats });
+    this.emit(sessionId, "chats_updated", { chats: this.visibleChats(session) });
   }
 
   async listChats(sessionId: string, limit = 100): Promise<ChatSummary[]> {
     const session = this.mustGetSession(sessionId);
-    return session.chats.slice(0, limit);
+    return session.chats
+      .filter((chat) => chat.isPrivate)
+      .sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0))
+      .slice(0, limit);
   }
 
   async getChatHistory(
@@ -225,5 +242,11 @@ export class MockTelegramAdapter implements TelegramAdapter {
       throw new Error(`Unknown chat ${chatId}`);
     }
     return messages;
+  }
+
+  private visibleChats(session: MockSession): ChatSummary[] {
+    return session.chats
+      .filter((chat) => chat.isPrivate)
+      .sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0));
   }
 }

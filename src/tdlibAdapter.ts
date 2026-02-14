@@ -133,28 +133,77 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
 
   async listChats(sessionId: string, limit = 100): Promise<ChatSummary[]> {
     const session = this.mustGetSession(sessionId);
-    const result = await session.client.invoke({
-      _: "getChats",
-      chat_list: {
-        _: "chatListMain",
+    const requestedLimit = Math.min(Math.max(limit * 2, 120), 400);
+    const cachedChats = [...session.chatsCache.values()]
+      .sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0))
+      .slice(0, limit);
+
+    const result = await this.invokeWithTimeout<any>(
+      session,
+      {
+        _: "getChats",
+        chat_list: {
+          _: "chatListMain",
+        },
+        limit: requestedLimit,
       },
-      limit,
-    });
+      4000,
+    ).catch(() => null);
+
+    if (!result) {
+      this.emit(sessionId, "chats_updated", { chats: cachedChats });
+      return cachedChats;
+    }
 
     const chatIds = (result?.chat_ids ?? []) as number[];
     const chats: ChatSummary[] = [];
-    for (const chatId of chatIds) {
-      const chat = await session.client.invoke({
-        _: "getChat",
-        chat_id: chatId,
-      });
-      const mapped = this.mapChat(chat);
-      session.chatsCache.set(mapped.id, mapped);
-      chats.push(mapped);
+    const chunkSize = 8;
+    const startedAt = Date.now();
+    const totalBudgetMs = 10_000;
+
+    for (let index = 0; index < chatIds.length; index += chunkSize) {
+      if (Date.now() - startedAt > totalBudgetMs) {
+        break;
+      }
+
+      const chunk = chatIds.slice(index, index + chunkSize);
+      const mappedChunk = await Promise.all(
+        chunk.map(async (chatId) => {
+          try {
+            const chat = await this.invokeWithTimeout<any>(
+              session,
+              {
+                _: "getChat",
+                chat_id: chatId,
+              },
+              1200,
+            );
+            return this.mapChat(chat);
+          } catch {
+            return null;
+          }
+        }),
+      );
+
+      for (const mapped of mappedChunk) {
+        if (!mapped?.isPrivate) {
+          continue;
+        }
+        session.chatsCache.set(mapped.id, mapped);
+        chats.push(mapped);
+      }
+
+      if (chats.length >= limit) {
+        break;
+      }
     }
 
-    this.emit(sessionId, "chats_updated", { chats });
-    return chats;
+    const sorted = (chats.length > 0 ? chats : cachedChats)
+      .sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0))
+      .slice(0, limit);
+
+    this.emit(sessionId, "chats_updated", { chats: sorted });
+    return sorted;
   }
 
   async getChatHistory(
@@ -168,7 +217,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
       _: "getChatHistory",
       chat_id: chatId,
       from_message_id: fromMessageId ?? 0,
-      offset: 0,
+      offset: fromMessageId ? -1 : 0,
       limit,
       only_local: false,
     });
@@ -200,7 +249,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
         _: "getChatHistory",
         chat_id: chatId,
         from_message_id: fromMessageId,
-        offset: 0,
+        offset: fromMessageId ? -1 : 0,
         limit: 100,
         only_local: false,
       });
@@ -419,19 +468,19 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
   }
 
   private mapChat(chat: any): ChatSummary {
+    const lastMessageTs = Number(chat?.last_message?.date ?? 0) * 1000;
     return {
       id: Number(chat?.id ?? 0),
       title: String(chat?.title ?? "Unknown chat"),
       unreadCount: Number(chat?.unread_count ?? 0),
       lastMessageSnippet: this.extractMessageText(chat?.last_message),
+      lastMessageTs: Number.isFinite(lastMessageTs) ? lastMessageTs : undefined,
+      isPrivate: this.isPrivateChat(chat),
     };
   }
 
   private mapMessage(session: TdlibSession, chatId: number, message: any): ChatMessage | null {
     const text = this.extractMessageText(message);
-    if (!text) {
-      return null;
-    }
 
     const senderUserId = this.extractSenderUserId(message?.sender_id);
     const senderLabel = senderUserId !== null && senderUserId === session.myUserId ? "Me" : "Other";
@@ -459,22 +508,63 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
   private extractMessageText(message: any): string {
     const content = message?.content;
     if (!content || typeof content !== "object") {
-      return "";
+      return "[Unsupported message]";
     }
 
     if (content._ === "messageText") {
-      return String(content.text?.text ?? "").trim();
+      return String(content.text?.text ?? "").trim() || "[Text message]";
     }
 
     if (content._ === "messagePhoto") {
-      return String(content.caption?.text ?? "").trim();
+      return String(content.caption?.text ?? "").trim() || "[Photo]";
     }
 
     if (content._ === "messageDocument") {
-      return String(content.caption?.text ?? "").trim();
+      return String(content.caption?.text ?? "").trim() || "[Document]";
     }
 
-    return "";
+    if (content._ === "messageVideo") {
+      return String(content.caption?.text ?? "").trim() || "[Video]";
+    }
+
+    if (content._ === "messageAudio") {
+      return String(content.caption?.text ?? "").trim() || "[Audio]";
+    }
+
+    if (content._ === "messageAnimation") {
+      return String(content.caption?.text ?? "").trim() || "[GIF]";
+    }
+
+    if (content._ === "messageVoiceNote") {
+      return "[Voice message]";
+    }
+
+    if (content._ === "messageSticker") {
+      return "[Sticker]";
+    }
+
+    if (content._ === "messageCall") {
+      return "[Call]";
+    }
+
+    if (content._ === "messageChatAddMembers") {
+      return "[Members added]";
+    }
+
+    if (content._ === "messageChatDeleteMember") {
+      return "[Member removed]";
+    }
+
+    if (content._ === "messagePinMessage") {
+      return "[Pinned message]";
+    }
+
+    return `[${String(content._ ?? "Unsupported message")}]`;
+  }
+
+  private isPrivateChat(chat: any): boolean {
+    const type = chat?.type?._;
+    return type === "chatTypePrivate" || type === "chatTypeSecret";
   }
 
   private emit(sessionId: string, type: TdlibEvent["type"], payload: unknown): void {
@@ -483,6 +573,29 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
       sessionId,
       payload,
       ts: Date.now(),
+    });
+  }
+
+  private async invokeWithTimeout<T>(
+    session: TdlibSession,
+    query: Record<string, unknown>,
+    timeoutMs: number,
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        reject(new Error(`TDLib query timeout: ${String(query._ ?? "unknown")}`));
+      }, timeoutMs);
+
+      session.client
+        .invoke(query)
+        .then((result: T) => {
+          clearTimeout(timeout);
+          resolve(result);
+        })
+        .catch((error: unknown) => {
+          clearTimeout(timeout);
+          reject(error);
+        });
     });
   }
 

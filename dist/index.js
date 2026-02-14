@@ -28,6 +28,9 @@ const sessions = new Set();
 const phoneSchema = z.object({
     phoneNumber: z.string().min(6),
 });
+const resumeSchema = z.object({
+    sessionId: z.string().min(8).max(128),
+});
 const codeSchema = z.object({
     code: z.string().min(3),
 });
@@ -47,6 +50,20 @@ app.post("/sessions", async (_req, res) => {
         sessions.add(sessionId);
         const info = adapter.getSessionInfo(sessionId);
         res.status(201).json({ sessionId, authState: info.authState });
+    }
+    catch (error) {
+        handleError(res, error);
+    }
+});
+app.post("/sessions/resume", async (req, res) => {
+    try {
+        const { sessionId } = resumeSchema.parse(req.body);
+        if (!sessions.has(sessionId)) {
+            await adapter.createSession(sessionId);
+            sessions.add(sessionId);
+        }
+        const info = adapter.getSessionInfo(sessionId);
+        res.status(200).json({ sessionId, authState: info.authState });
     }
     catch (error) {
         handleError(res, error);
