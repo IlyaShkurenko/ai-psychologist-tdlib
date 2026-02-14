@@ -133,51 +133,49 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
 
   async listChats(sessionId: string, limit = 100): Promise<ChatSummary[]> {
     const session = this.mustGetSession(sessionId);
-    const requestedLimit = Math.min(Math.max(limit * 2, 120), 400);
-    const cachedChats = [...session.chatsCache.values()]
-      .sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0))
-      .slice(0, limit);
+    const requestedLimit = Math.min(Math.max(limit * 6, 500), 2000);
+    const cachedChats = [...session.chatsCache.values()].sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0));
+    await this.preloadMainChats(session, 6);
+    let result = await session.client.invoke({
+      _: "getChats",
+      chat_list: {
+        _: "chatListMain",
+      },
+      limit: requestedLimit,
+    });
 
-    const result = await this.invokeWithTimeout<any>(
-      session,
-      {
+    let chatIds = (result?.chat_ids ?? []) as number[];
+    if (chatIds.length === 0) {
+      await this.preloadMainChats(session, 6);
+      result = await session.client.invoke({
         _: "getChats",
         chat_list: {
           _: "chatListMain",
         },
         limit: requestedLimit,
-      },
-      4000,
-    ).catch(() => null);
+      });
+      chatIds = (result?.chat_ids ?? []) as number[];
 
-    if (!result) {
-      this.emit(sessionId, "chats_updated", { chats: cachedChats });
-      return cachedChats;
+      if (chatIds.length === 0) {
+        const fallback = cachedChats.slice(0, limit);
+        this.emit(sessionId, "chats_updated", { chats: fallback });
+        return fallback;
+      }
     }
 
-    const chatIds = (result?.chat_ids ?? []) as number[];
     const chats: ChatSummary[] = [];
-    const chunkSize = 8;
-    const startedAt = Date.now();
-    const totalBudgetMs = 10_000;
+    const chunkSize = 20;
+    const privateTarget = Math.max(limit * 2, limit);
 
     for (let index = 0; index < chatIds.length; index += chunkSize) {
-      if (Date.now() - startedAt > totalBudgetMs) {
-        break;
-      }
-
       const chunk = chatIds.slice(index, index + chunkSize);
       const mappedChunk = await Promise.all(
         chunk.map(async (chatId) => {
           try {
-            const chat = await this.invokeWithTimeout<any>(
-              session,
-              {
-                _: "getChat",
-                chat_id: chatId,
-              },
-              1200,
-            );
+            const chat = await session.client.invoke({
+              _: "getChat",
+              chat_id: chatId,
+            });
             return this.mapChat(chat);
           } catch {
             return null;
@@ -193,7 +191,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
         chats.push(mapped);
       }
 
-      if (chats.length >= limit) {
+      if (chats.length >= privateTarget) {
         break;
       }
     }
@@ -217,7 +215,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
       _: "getChatHistory",
       chat_id: chatId,
       from_message_id: fromMessageId ?? 0,
-      offset: fromMessageId ? -1 : 0,
+      offset: 0,
       limit,
       only_local: false,
     });
@@ -249,7 +247,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
         _: "getChatHistory",
         chat_id: chatId,
         from_message_id: fromMessageId,
-        offset: fromMessageId ? -1 : 0,
+        offset: 0,
         limit: 100,
         only_local: false,
       });
@@ -576,27 +574,26 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
     });
   }
 
-  private async invokeWithTimeout<T>(
-    session: TdlibSession,
-    query: Record<string, unknown>,
-    timeoutMs: number,
-  ): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        reject(new Error(`TDLib query timeout: ${String(query._ ?? "unknown")}`));
-      }, timeoutMs);
-
-      session.client
-        .invoke(query)
-        .then((result: T) => {
-          clearTimeout(timeout);
-          resolve(result);
-        })
-        .catch((error: unknown) => {
-          clearTimeout(timeout);
-          reject(error);
+  private async preloadMainChats(session: TdlibSession, attempts: number): Promise<void> {
+    for (let index = 0; index < attempts; index += 1) {
+      try {
+        await session.client.invoke({
+          _: "loadChats",
+          chat_list: {
+            _: "chatListMain",
+          },
+          limit: 100,
         });
-    });
+      } catch (error) {
+        const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+        if (message.includes("chat list is empty")) {
+          break;
+        }
+        if (message.includes("flood") || message.includes("too many requests")) {
+          break;
+        }
+      }
+    }
   }
 
   private mustGetSession(sessionId: string): TdlibSession {
