@@ -3,10 +3,19 @@ import dotenv from "dotenv";
 import express from "express";
 import { customAlphabet } from "nanoid";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createAdapter } from "./adapterFactory.js";
 dotenv.config();
-dotenv.config({ path: path.resolve(process.cwd(), "../.env") });
+const tdlibModuleDir = path.dirname(fileURLToPath(import.meta.url));
+for (const candidatePath of [
+    path.resolve(process.cwd(), ".env"),
+    path.resolve(process.cwd(), "../.env"),
+    path.resolve(tdlibModuleDir, "../.env"),
+    path.resolve(tdlibModuleDir, "../../.env"),
+]) {
+    dotenv.config({ path: candidatePath });
+}
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));

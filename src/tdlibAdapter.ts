@@ -26,6 +26,8 @@ interface TdlibSession {
   chatsCache: Map<number, ChatSummary>;
 }
 
+type TdChatListType = "chatListMain" | "chatListArchive";
+
 interface TdlibRuntimeConfig {
   apiId: number;
   apiHash: string;
@@ -135,32 +137,27 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
     const session = this.mustGetSession(sessionId);
     const requestedLimit = Math.min(Math.max(limit * 6, 500), 2000);
     const cachedChats = [...session.chatsCache.values()].sort((a, b) => (b.lastMessageTs ?? 0) - (a.lastMessageTs ?? 0));
-    await this.preloadMainChats(session, 6);
-    let result = await session.client.invoke({
-      _: "getChats",
-      chat_list: {
-        _: "chatListMain",
-      },
-      limit: requestedLimit,
-    });
-
-    let chatIds = (result?.chat_ids ?? []) as number[];
-    if (chatIds.length === 0) {
-      await this.preloadMainChats(session, 6);
-      result = await session.client.invoke({
+    const allChatIds = new Set<number>();
+    for (const listType of ["chatListMain", "chatListArchive"] as TdChatListType[]) {
+      await this.preloadChats(session, listType, 6);
+      const result = await session.client.invoke({
         _: "getChats",
         chat_list: {
-          _: "chatListMain",
+          _: listType,
         },
         limit: requestedLimit,
       });
-      chatIds = (result?.chat_ids ?? []) as number[];
 
-      if (chatIds.length === 0) {
-        const fallback = cachedChats.slice(0, limit);
-        this.emit(sessionId, "chats_updated", { chats: fallback });
-        return fallback;
+      const chatIds = (result?.chat_ids ?? []) as number[];
+      for (const chatId of chatIds) {
+        allChatIds.add(chatId);
       }
+    }
+    const chatIds = [...allChatIds];
+    if (chatIds.length === 0) {
+      const fallback = cachedChats.slice(0, limit);
+      this.emit(sessionId, "chats_updated", { chats: fallback });
+      return fallback;
     }
 
     const chats: ChatSummary[] = [];
@@ -184,7 +181,7 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
       );
 
       for (const mapped of mappedChunk) {
-        if (!mapped?.isPrivate) {
+        if (!mapped || mapped.isPrivate === false) {
           continue;
         }
         session.chatsCache.set(mapped.id, mapped);
@@ -497,7 +494,8 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
     if (!senderId || typeof senderId !== "object") {
       return null;
     }
-    if (senderId._ === "messageSenderUser") {
+    const type = this.readTdType(senderId);
+    if (type === "messageSenderUser") {
       return Number(senderId.user_id ?? 0);
     }
     return null;
@@ -509,60 +507,110 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
       return "[Unsupported message]";
     }
 
-    if (content._ === "messageText") {
+    const contentType = this.readTdType(content);
+
+    if (contentType === "messageText") {
       return String(content.text?.text ?? "").trim() || "[Text message]";
     }
 
-    if (content._ === "messagePhoto") {
+    if (contentType === "messagePhoto") {
       return String(content.caption?.text ?? "").trim() || "[Photo]";
     }
 
-    if (content._ === "messageDocument") {
+    if (contentType === "messageDocument") {
       return String(content.caption?.text ?? "").trim() || "[Document]";
     }
 
-    if (content._ === "messageVideo") {
+    if (contentType === "messageVideo") {
       return String(content.caption?.text ?? "").trim() || "[Video]";
     }
 
-    if (content._ === "messageAudio") {
+    if (contentType === "messageAudio") {
       return String(content.caption?.text ?? "").trim() || "[Audio]";
     }
 
-    if (content._ === "messageAnimation") {
+    if (contentType === "messageAnimation") {
       return String(content.caption?.text ?? "").trim() || "[GIF]";
     }
 
-    if (content._ === "messageVoiceNote") {
+    if (contentType === "messageVoiceNote") {
       return "[Voice message]";
     }
 
-    if (content._ === "messageSticker") {
+    if (contentType === "messageSticker") {
       return "[Sticker]";
     }
 
-    if (content._ === "messageCall") {
+    if (contentType === "messageCall") {
       return "[Call]";
     }
 
-    if (content._ === "messageChatAddMembers") {
+    if (contentType === "messageChatAddMembers") {
       return "[Members added]";
     }
 
-    if (content._ === "messageChatDeleteMember") {
+    if (contentType === "messageChatDeleteMember") {
       return "[Member removed]";
     }
 
-    if (content._ === "messagePinMessage") {
+    if (contentType === "messagePinMessage") {
       return "[Pinned message]";
     }
 
-    return `[${String(content._ ?? "Unsupported message")}]`;
+    return `[${String(contentType ?? "Unsupported message")}]`;
   }
 
-  private isPrivateChat(chat: any): boolean {
-    const type = chat?.type?._;
-    return type === "chatTypePrivate" || type === "chatTypeSecret";
+  private isPrivateChat(chat: any): boolean | undefined {
+    const chatType = chat?.type;
+    const typeName = this.readTdType(chatType);
+    const normalizedType = String(typeName ?? "").toLowerCase();
+    if (normalizedType.includes("private") || normalizedType.includes("secret")) {
+      return true;
+    }
+    if (
+      normalizedType.includes("basicgroup") ||
+      normalizedType.includes("supergroup") ||
+      normalizedType.includes("channel")
+    ) {
+      return false;
+    }
+
+    if (chatType && typeof chatType === "object") {
+      if (
+        this.hasPositiveId(chatType.user_id) ||
+        this.hasPositiveId(chatType.userId) ||
+        this.hasPositiveId(chatType.secret_chat_id) ||
+        this.hasPositiveId(chatType.secretChatId)
+      ) {
+        return true;
+      }
+      if (
+        this.hasPositiveId(chatType.basic_group_id) ||
+        this.hasPositiveId(chatType.basicGroupId) ||
+        this.hasPositiveId(chatType.supergroup_id) ||
+        this.hasPositiveId(chatType.supergroupId) ||
+        this.hasPositiveId(chatType.channel_id) ||
+        this.hasPositiveId(chatType.channelId)
+      ) {
+        return false;
+      }
+    }
+
+    return undefined;
+  }
+
+  private hasPositiveId(value: unknown): boolean {
+    if (typeof value === "number") {
+      return Number.isFinite(value) && value > 0;
+    }
+    if (typeof value === "bigint") {
+      return value > 0n;
+    }
+    if (typeof value === "string") {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) && parsed > 0;
+    }
+    return false;
   }
 
   private emit(sessionId: string, type: TdlibEvent["type"], payload: unknown): void {
@@ -574,13 +622,17 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
     });
   }
 
-  private async preloadMainChats(session: TdlibSession, attempts: number): Promise<void> {
+  private async preloadChats(
+    session: TdlibSession,
+    listType: TdChatListType,
+    attempts: number,
+  ): Promise<void> {
     for (let index = 0; index < attempts; index += 1) {
       try {
         await session.client.invoke({
           _: "loadChats",
           chat_list: {
-            _: "chatListMain",
+            _: listType,
           },
           limit: 100,
         });
@@ -594,6 +646,22 @@ export class TdlibTelegramAdapter implements TelegramAdapter {
         }
       }
     }
+  }
+
+  private readTdType(entity: any): string | undefined {
+    if (!entity || typeof entity !== "object") {
+      return undefined;
+    }
+    if (typeof entity._ === "string") {
+      return entity._;
+    }
+    if (typeof entity["@type"] === "string") {
+      return entity["@type"];
+    }
+    if (typeof entity.type === "string") {
+      return entity.type;
+    }
+    return undefined;
   }
 
   private mustGetSession(sessionId: string): TdlibSession {
